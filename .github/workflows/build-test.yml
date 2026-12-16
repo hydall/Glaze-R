@@ -1,0 +1,189 @@
+name: Build (Test, debug-signed)
+
+# Trimmed copy of build-branch.yml.disabled for quick test builds in this fork.
+# Needs no repository secrets: with KEYSTORE_BASE64 unset, android/app/build.gradle.kts
+# signs the release APK with the Android debug key. The debug keystore is cached
+# so consecutive builds share a signature and install over each other.
+# Cloud sync keys (Dropbox / Google Drive) are not set, so those features are off.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_android:
+        description: 'Android (APK, debug-signed)'
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: 'Windows (ZIP)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    outputs:
+      version:      ${{ steps.meta.outputs.version }}
+      build_date:   ${{ steps.meta.outputs.build_date }}
+      build_branch: ${{ steps.meta.outputs.build_branch }}
+      file_slug:    ${{ steps.meta.outputs.file_slug }}
+      git_sha:      ${{ steps.meta.outputs.git_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Compute metadata
+        id: meta
+        run: |
+          git fetch --tags --force
+          VERSION=$(bash .github/scripts/calver.sh current)
+          BUILD_BRANCH="${{ github.ref_name }}"
+          SAFE_BRANCH=$(echo "$BUILD_BRANCH" | sed 's#[/ ]#-#g')
+          echo "version=$VERSION"                                   >> $GITHUB_OUTPUT
+          echo "build_date=$(date -u '+%d/%m/%Y %H:%M')"            >> $GITHUB_OUTPUT
+          echo "build_branch=$BUILD_BRANCH"                         >> $GITHUB_OUTPUT
+          echo "file_slug=GR-$(date -u '+%d%m%Y-%H%M')-$SAFE_BRANCH" >> $GITHUB_OUTPUT
+          echo "git_sha=$(git rev-parse HEAD)"                      >> $GITHUB_OUTPUT
+
+  build-android:
+    needs: metadata
+    if: ${{ github.event.inputs.build_android == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Stamp version
+        run: bash .github/scripts/stamp_version.sh "${{ needs.metadata.outputs.version }}"
+
+      - name: Create empty .env
+        # .env is a bundled asset, so it must exist; no keys are filled in.
+        run: cp .env.example .env
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: 'stable'
+          cache: true
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Cache pub
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-
+
+      # Keeps the same debug key between runs, so a new test APK installs over
+      # the previous one. If the cache expires, a new key is generated and the
+      # old install has to be removed first.
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Generate code
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      - name: Build APK (universal, debug-signed)
+        run: |
+          set -euo pipefail
+          flutter build apk --release --no-pub \
+            --target-platform android-arm,android-arm64 \
+            "--dart-define=APP_VERSION=${{ needs.metadata.outputs.version }}" \
+            "--dart-define=BUILD_DATE=${{ needs.metadata.outputs.build_date }}" \
+            "--dart-define=BUILD_BRANCH=${{ needs.metadata.outputs.build_branch }}" \
+            "--dart-define=BUILD_COMMIT=${{ needs.metadata.outputs.git_sha }}" \
+            "--dart-define=BUILD_CHANNEL=nightly"
+          mv build/app/outputs/flutter-apk/app-release.apk \
+             "build/app/outputs/flutter-apk/${{ needs.metadata.outputs.file_slug }}.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Glaze-R-test-APK
+          path: "build/app/outputs/flutter-apk/${{ needs.metadata.outputs.file_slug }}.apk"
+
+  build-windows:
+    needs: metadata
+    if: ${{ github.event.inputs.build_windows == 'true' }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Stamp version
+        shell: bash
+        run: bash .github/scripts/stamp_version.sh "${{ needs.metadata.outputs.version }}"
+
+      - name: Create empty .env
+        shell: bash
+        run: cp .env.example .env
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: 'stable'
+          cache: true
+
+      - name: Cache pub
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Generate code
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      - name: Build Windows (release)
+        run: >
+          flutter build windows --release --no-pub
+          "--dart-define=APP_VERSION=${{ needs.metadata.outputs.version }}"
+          "--dart-define=BUILD_DATE=${{ needs.metadata.outputs.build_date }}"
+          "--dart-define=BUILD_BRANCH=${{ needs.metadata.outputs.build_branch }}"
+          "--dart-define=BUILD_COMMIT=${{ needs.metadata.outputs.git_sha }}"
+          "--dart-define=BUILD_CHANNEL=nightly"
+
+      - name: Zip Windows build
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/windows/x64/runner/Release/* `
+            -DestinationPath "${{ needs.metadata.outputs.file_slug }}-windows.zip"
+
+      - name: Upload Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: Glaze-R-test-Windows
+          path: "${{ needs.metadata.outputs.file_slug }}-windows.zip"
